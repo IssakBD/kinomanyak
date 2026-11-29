@@ -101,8 +101,8 @@ def test_no_match(capsys):
     assert "нет подходящего" in capsys.readouterr().out
 
 
-def test_ok_without_picks_is_invalid():
-    assert kino.pick(Stub(answer()), "m", QUERY, FILMS) == ("invalid", [])
+def test_ok_without_picks_is_no_match():
+    assert kino.pick(Stub(answer()), "m", QUERY, FILMS) == ("no_match", [])
 
 
 def test_refusal():
@@ -147,18 +147,21 @@ def test_prompt_has_tags_and_given_catalog():
 def test_fallback_to_cloud_when_local_down():
     local = Stub(error=openai.APIConnectionError(request=REQUEST))
     cloud = Stub(answer("a-4"))
-    tries = [("локальная", local, "local-m", "none"),
-             ("облачная", cloud, "cloud-m", None)]
+    tries = [("локальная", local, "local-m",
+              {"reasoning_effort": "none", "temperature": 0.0}),
+             ("облачная", cloud, "cloud-m", {"reasoning_effort": None})]
     outcome, ids, model = kino.recommend(QUERY, FILMS, tries)
     assert (outcome, ids, model) == ("ok", ["a-4"], "cloud-m")
     assert local.calls[0]["reasoning_effort"] == "none"
+    assert local.calls[0]["temperature"] == 0.0
     assert "reasoning_effort" not in cloud.calls[0]
+    assert "temperature" not in cloud.calls[0]
 
 
 def test_no_fallback_on_no_match():
     cloud = Stub(answer("a-4"))
-    tries = [("локальная", Stub(answer(status="no_match")), "local-m", None),
-             ("облачная", cloud, "cloud-m", None)]
+    tries = [("локальная", Stub(answer(status="no_match")), "local-m", {}),
+             ("облачная", cloud, "cloud-m", {})]
     assert kino.recommend(QUERY, FILMS, tries)[0] == "no_match"
     assert not cloud.calls
 
@@ -199,3 +202,12 @@ def test_json_prompt_alien_id_still_invalid(log_path):
 
 def test_json_prompt_broken_json_is_invalid():
     assert kino.pick(NoSchemaStub('{"status": "ok"'), "m", QUERY, FILMS) == ("invalid", [])
+
+
+def test_backends_read_temperature_from_env(monkeypatch):
+    monkeypatch.setenv("KINO_BACKEND", "local")
+    monkeypatch.setenv("LOCAL_TEMPERATURE", "0")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    local, cloud = kino.backends()
+    assert local[3]["temperature"] == 0.0
+    assert "temperature" not in cloud[3]
