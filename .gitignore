@@ -1,0 +1,18 @@
+# секреты
+.env
+.env.*
+!.env.example
+
+# окружение и кэши
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# раздатка курса
+specs/
+
+.DS_Store
+
+# кэш ответа Wikidata, пересобирается build_catalog.py
+data/wikidata_raw.json
