@@ -29,7 +29,7 @@
 - [x] 0.1 git, uv, Python 3.12, зависимости, `.gitignore`, `.env.example`, pytest config
 - [x] 0.2 Ollama установлена, `qwen3.5:4b` = GGUF-сборка (MLX не умеет structured output)
 - [x] 0.3 `.env` с `OPENAI_API_KEY`, облачная `gpt-5-mini` отвечает
-- [ ] 0.4 Репозиторий на GitHub, push
+- [x] 0.4 Репозиторий на GitHub (публичный), push: https://github.com/IssakBD/kinomanyak
 
 ### Common
 - [x] 1. Каталог: `build_catalog.py` (Wikidata) → `films.json`, 57 фильмов, 12 KZ (5 из раздатки)
