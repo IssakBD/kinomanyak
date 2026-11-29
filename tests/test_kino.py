@@ -38,11 +38,20 @@ def answer(*ids, status="ok"):
                        picks=[{"film_id": i, "why": f"потому что {i}"} for i in ids])
 
 
-class Stub:
-    """Ведёт себя как client: client.chat.completions.parse(...)."""
+def is_choice(schema):
+    return "picks" in schema.model_fields
 
-    def __init__(self, result=None, error=None, refusal=None):
+
+class Stub:
+    """Ведёт себя как client: client.chat.completions.parse(...).
+
+    На схему Filters отвечает фильтрами (по умолчанию — без условий),
+    на схему выбора — result. error и refusal действуют на оба вызова.
+    """
+
+    def __init__(self, result=None, error=None, refusal=None, filters=None):
         self.result, self.error, self.refusal = result, error, refusal
+        self.filters = filters or {}
         self.calls = []
         self.chat = SimpleNamespace(completions=SimpleNamespace(parse=self.parse))
 
@@ -50,8 +59,14 @@ class Stub:
         self.calls.append(kwargs)
         if self.error:
             raise self.error
-        message = SimpleNamespace(parsed=self.result, refusal=self.refusal)
+        schema = kwargs["response_format"]
+        parsed = self.result if is_choice(schema) else schema(**self.filters)
+        message = SimpleNamespace(parsed=None if self.refusal else parsed,
+                                  refusal=self.refusal)
         return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=USAGE)
+
+    def choice_calls(self):
+        return [c for c in self.calls if is_choice(c["response_format"])]
 
 
 @pytest.fixture(autouse=True)
@@ -136,12 +151,12 @@ def test_validation_error_is_invalid():
 def test_prompt_has_tags_and_given_catalog():
     stub = Stub(answer("a-1"))
     kino.pick(stub, "m", QUERY, FILMS)
-    prompt = "\n".join(m["content"] for m in stub.calls[0]["messages"])
+    prompt = "\n".join(m["content"] for m in stub.choice_calls()[0]["messages"])
     assert f"<запрос>\n{QUERY}\n</запрос>" in prompt
     assert "<каталог>" in prompt and "</каталог>" in prompt
     for film in FILMS:
         assert json.dumps(film["title"], ensure_ascii=False) in prompt
-    assert stub.calls[0]["response_format"] is kino.Choice
+    assert stub.choice_calls()[0]["response_format"] is kino.Choice
 
 
 def test_fallback_to_cloud_when_local_down():
@@ -190,7 +205,8 @@ class NoSchemaStub(Stub):
 def test_no_structured_output_falls_back_to_json_prompt(log_path):
     stub = NoSchemaStub("```json\n" + answer("a-2").model_dump_json() + "\n```")
     assert kino.pick(stub, "m", QUERY, FILMS) == ("ok", ["a-2"])
-    assert "response_format" not in stub.calls[1]
+    # фильтры и выбор: по одному parse (501) и одному create без схемы
+    assert sum("response_format" not in c for c in stub.calls) == 2
     assert rows(log_path)[-1]["mode"] == "json_in_prompt"
 
 
@@ -211,3 +227,53 @@ def test_backends_read_temperature_from_env(monkeypatch):
     local, cloud = kino.backends()
     assert local[3]["temperature"] == 0.0
     assert "temperature" not in cloud[3]
+
+
+# ---------- Rare: условия проверяет код ----------
+
+def test_filters_cut_catalog_before_choice(log_path):
+    stub = Stub(answer("a-1"), filters={"max_minutes": 95})
+    assert kino.pick(stub, "m", QUERY, FILMS) == ("ok", ["a-1"])
+    prompt = "\n".join(m["content"] for m in stub.choice_calls()[0]["messages"])
+    assert '"Первый"' in prompt and '"Второй"' not in prompt  # 100 мин > 95
+    steps = [r["step"] for r in rows(log_path)]
+    assert steps == ["filters", "choice"]
+    assert rows(log_path)[-1]["request"]["catalog_ids"] == ["a-1"]
+
+
+def test_code_drops_film_that_breaks_filter(capsys, log_path):
+    # модель выбрала фильм на 120 мин, хотя условие «до 100»
+    stub = Stub(answer("a-4", "a-1"), filters={"max_minutes": 100})
+    assert kino.pick(stub, "m", QUERY, FILMS) == ("ok", ["a-1"])
+    assert "Четвёртый" not in capsys.readouterr().out
+    assert rows(log_path)[-1]["violations"][0]["id"] == "a-4"
+
+
+def test_only_breaking_film_gives_no_match():
+    stub = Stub(answer("a-3"), filters={"exclude_genres": ["ужасы"]})
+    assert kino.pick(stub, "m", QUERY, FILMS) == ("no_match", [])
+
+
+def test_nothing_left_after_filters_skips_choice(capsys, log_path):
+    stub = Stub(answer("a-1"), filters={"max_minutes": 60})
+    assert kino.pick(stub, "m", QUERY, FILMS) == ("no_match", [])
+    assert not stub.choice_calls()
+    assert rows(log_path)[-1]["step"] == "choice"
+    assert "до 60 мин" in capsys.readouterr().out
+
+
+def test_filter_words_only_from_catalog():
+    schema = kino.filters_schema(FILMS)
+    assert schema(languages=["казахский"]).languages == ["казахский"]
+    with pytest.raises(Exception):
+        schema(languages=["kazakh"])
+    with pytest.raises(Exception):
+        schema(must_genres=["family"])
+
+
+def test_violations_rules():
+    f = kino.Filters(max_minutes=100, languages=["казахский"],
+                     exclude_genres=["ужасы"], must_genres=["комедия", "драма"])
+    assert kino.violations(FILMS[0], f) == []                 # 90 мин, каз., комедия
+    assert kino.violations(FILMS[1], f) == ["язык не казахский"]
+    assert len(kino.violations(FILMS[2], f)) == 4           # 110, фр., ужасы, нет жанра
