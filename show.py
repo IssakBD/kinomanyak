@@ -38,6 +38,7 @@ def summary(rows):
         "calls": len(rows),
         "outcomes": Counter(r.get("outcome") for r in rows),
         "rejected": sum(len(r.get("rejected") or []) for r in rows),
+        "violations": sum(len(r.get("violations") or []) for r in rows),
         "json_in_prompt": sum(r.get("mode") == "json_in_prompt" for r in rows),
         "with_usage": len(with_usage),
         "prompt": prompt,
@@ -51,29 +52,48 @@ def money(value):
     return "нет цены" if value is None else f"${value:.4f}"
 
 
+def same_in_cloud(prompt, completion):
+    cost_in, cost_out = kino.PRICES[COMPARE]
+    return (prompt * cost_in + completion * cost_out) / 1_000_000
+
+
 def show(rows):
+    """По моделям: шаги filters и choice отдельно, итог — за запрос.
+
+    Запрос = строка шага choice (у Common она единственная); строки filters —
+    дополнительные вызовы того же запроса.
+    """
     by_model = defaultdict(list)
     for r in rows:
         by_model[r.get("model")].append(r)
     total_usd = 0.0
     for model, group in sorted(by_model.items(), key=lambda x: -len(x[1])):
+        steps = defaultdict(list)
+        for r in group:
+            steps[r.get("step", "choice")].append(r)
+        requests = len(steps["choice"]) or 1
         s = summary(group)
-        n = s["with_usage"] or 1
-        print(f"\n{model}: {s['calls']} вызовов")
-        print(f"  исходы: {dict(s['outcomes'])}")
-        print(f"  чужих id отклонено: {s['rejected']}")
+        print(f"\n{model}: {len(steps['choice'])} запросов, {s['calls']} вызовов модели")
+        for step in ("filters", "choice"):
+            if not steps[step]:
+                continue
+            t = summary(steps[step])
+            n = t["with_usage"] or 1
+            print(f"  шаг {step}: {t['calls']} вызовов, исходы {dict(t['outcomes'])}; "
+                  f"в среднем вход {t['prompt'] // n}, выход {t['completion'] // n} токенов")
+        print(f"  чужих id отклонено: {s['rejected']}, нарушений условий убрано: "
+              f"{s['violations']}")
         if s["json_in_prompt"]:
             print(f"  без structured output (схема в промпте): {s['json_in_prompt']}")
-        print(f"  токены: вход {s['prompt']}, выход {s['completion']}; "
-              f"на вызов в среднем вход {s['prompt'] // n}, выход {s['completion'] // n}")
-        per_call = None if s["usd"] is None else s["usd"] / s["calls"]
-        print(f"  цена: всего {money(s['usd'])}, за вызов {money(per_call)}")
+        print(f"  токены всего: вход {s['prompt']}, выход {s['completion']}; "
+              f"на запрос вход {s['prompt'] // requests}, выход {s['completion'] // requests}")
+        per_request = None if s["usd"] is None else s["usd"] / requests
+        print(f"  цена: всего {money(s['usd'])}, за запрос {money(per_request)}")
         if s["usd"] == 0 and model != COMPARE and COMPARE in kino.PRICES:
-            cost_in, cost_out = kino.PRICES[COMPARE]
-            same = (s["prompt"] * cost_in + s["completion"] * cost_out) / 1_000_000
-            print(f"  те же токены в {COMPARE}: {money(same)}, за вызов {money(same / n)}")
-        if s["seconds"] is not None:
-            print(f"  время: в среднем {s['seconds']:.1f} с на вызов")
+            same = same_in_cloud(s["prompt"], s["completion"])
+            print(f"  те же токены в {COMPARE}: {money(same)}, за запрос {money(same / requests)}")
+        seconds = sum(r.get("seconds") or 0 for r in group)
+        print(f"  время: в среднем {seconds / requests:.1f} с на запрос")
         total_usd += s["usd"] or 0
     print(f"\nВсего: {len(rows)} вызовов, {money(total_usd)}")
 
